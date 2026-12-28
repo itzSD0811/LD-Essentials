@@ -8,14 +8,14 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/github/stars/OWNER/REPO?style=social" alt="GitHub stars">
-  <img src="https://img.shields.io/github/forks/OWNER/REPO?style=social" alt="GitHub forks">
-  <img src="https://img.shields.io/github/issues/OWNER/REPO" alt="Open issues">
-  <img src="https://img.shields.io/github/license/OWNER/REPO" alt="License">
+  <img src="https://img.shields.io/github/stars/itzSD0811/LD-Essentials?style=social" alt="GitHub stars">
+  <img src="https://img.shields.io/github/forks/itzSD0811/LD-Essentials?style=social" alt="GitHub forks">
+  <img src="https://img.shields.io/github/issues/itzSD0811/LD-Essentials" alt="Open issues">
+  <img src="https://img.shields.io/github/license/itzSD0811/LD-Essentials" alt="License">
 </p>
 
 > [!NOTE]
-> Replace `OWNER/REPO` in the shields above with the repository's GitHub `owner/repository` path. GitHub shields for stars, forks, issues, and license require a published repository to resolve.
+> GitHub shields for stars, forks, issues, and license require the repository and license to be publicly visible. The license badge may appear unavailable until a license file is added.
 
 A focused collection of interactive Adobe Photoshop scripts for compositing, canvas preparation, and large-format roll printing workflows.
 
@@ -83,4 +83,11 @@ Contributions are welcome. Keep changes focused, preserve Photoshop compatibilit
 
 ## License
 
-Add your chosen license file and update the shield/this section. Until a license is added, the repository should be treated as all rights reserved.
+This project is licensed under the [MIT License](LICENSE). Copyright (c) 2026 Sethru Wijayawansha.
+
+## Credits
+
+Created and maintained by **Sethru Wijayawansha (ItzSD)**.
+
+- GitHub: [@itzSD0811](https://github.com/itzSD0811)
+- Repository: [itzSD0811/LD-Essentials](https://github.com/itzSD0811/LD-Essentials)

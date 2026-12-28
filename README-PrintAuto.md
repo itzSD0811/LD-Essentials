@@ -103,3 +103,7 @@ flowchart TD
 ## Back to collection
 
 [Return to the main README](README.md)
+
+## Credits
+
+Script and documentation collection by **Sethru Wijayawansha (ItzSD)** — [@itzSD0811](https://github.com/itzSD0811).

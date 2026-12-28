@@ -92,3 +92,7 @@ If the active layer is a Background layer, the script renames it `Layer 0` befor
 ## Back to collection
 
 [Return to the main README](README.md)
+
+## Credits
+
+Script and documentation collection by **Sethru Wijayawansha (ItzSD)** — [@itzSD0811](https://github.com/itzSD0811).
