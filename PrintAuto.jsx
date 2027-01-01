@@ -3,14 +3,16 @@
 /*
     AutoPrint.jsx
     Photoshop 2022
-    Roll Packing System (18-inch or 24-inch @ 300 PPI)
+    Roll Packing System (12-inch or 24-inch @ 300 PPI)
 
-    - Output document created in INCHES (UnitValue(..., "in") @ 300 PPI)
-    - Max height: 120 inches per finish roll
-    - Multi-heuristic minimum-height packing (tightens gaps / minimizes roll length)
+    - Width options: 12 inch (max height 18 in) or 24 inch (max height 120 in)
+    - Checkbox: Auto-calculate height (unchecked = keep max height: 18" for 12" roll, 120" for 24" roll)
+    - Multi-heuristic minimum-height packing when auto-calc is enabled
+    - If height exceeds max limit, recommends which tabs/copies to uncheck and offers auto-uncheck retry
     - Top area: All open tabs with Checkbox + inline Qty box (Select All / Deselect All)
     - Bottom area: Only checked tabs appear in 3 laminate cards (default: Glossy Laminate)
     - Order: 1. Glossy Laminate -> 2. Glitter Laminate -> 3. Matte Laminate
+    - Final alert reports exact width & height in inches
     - Zero gap, No crop, No resize, No overlap, 90-degree rotation only
 */
 
@@ -20,8 +22,11 @@ app.bringToFront();
 
     var DEFAULT_ROLL_INCHES = 24;
     var PPI = 300;
-    var MAX_HEIGHT_INCHES = 120;
-    var MAX_HEIGHT_PX = MAX_HEIGHT_INCHES * PPI;
+
+    var ROLL_SPECS = {
+        12: { inches: 12, maxHeightInches: 18 },
+        24: { inches: 24, maxHeightInches: 120 }
+    };
 
     var FINISH_ORDER = [
         { key: "glossy",  label: "Glossy Laminate",  tag: "Glossy" },
@@ -123,10 +128,8 @@ app.bringToFront();
 
                     var score;
                     if (mode === "baf") {
-                        // Best Area Fit + slight top-left / y-height bias
                         score = areaWaste * 1000 + (f.y + h) * 10 + f.x;
                     } else {
-                        // Best Short Side Fit + y-height bias to keep roll compact
                         score = shortSide * 100000 + longSide * 100 + (f.y + h);
                     }
 
@@ -180,25 +183,42 @@ app.bringToFront();
         return copy;
     }
 
-    function packMinimumHeight(items, rollWidth) {
+    function packWithinMaxHeight(items, rollWidth, maxHeightPx, autoCalculateHeight) {
         var strategies = ["area", "maxSide", "height", "perimeter"];
         var modes = ["bssf", "baf"];
 
+        var fitsMaxLayout = null;
+        for (var s = 0; s < strategies.length && !fitsMaxLayout; s++) {
+            var sorted = sortItems(items, strategies[s]);
+            for (var m = 0; m < modes.length && !fitsMaxLayout; m++) {
+                var candidate = pack(sorted, maxHeightPx, rollWidth, modes[m]);
+                if (candidate) {
+                    fitsMaxLayout = candidate;
+                }
+            }
+        }
+
+        if (!fitsMaxLayout) {
+            return null;
+        }
+
+        if (!autoCalculateHeight) {
+            return {
+                layout: fitsMaxLayout,
+                heightPx: maxHeightPx
+            };
+        }
+
         var totalArea = 0;
-        var maxDim = 0;
         for (var i = 0; i < items.length; i++) {
             totalArea += items[i].w * items[i].h;
-            maxDim = Math.max(maxDim, items[i].w, items[i].h);
         }
 
         var lowerBound = Math.max(1, Math.floor(totalArea / rollWidth));
-        var upperBound = Math.min(
-            MAX_HEIGHT_PX,
-            Math.max(lowerBound + maxDim, Math.ceil((totalArea / rollWidth) * 1.8) + maxDim)
-        );
+        var upperBound = Math.min(maxHeightPx, computeLayoutHeight(fitsMaxLayout));
 
-        var globalBestLayout = null;
-        var globalBestHeight = Infinity;
+        var globalBestLayout = fitsMaxLayout;
+        var globalBestHeight = upperBound;
 
         for (var s = 0; s < strategies.length; s++) {
             var sorted = sortItems(items, strategies[s]);
@@ -206,7 +226,7 @@ app.bringToFront();
             for (var m = 0; m < modes.length; m++) {
                 var mode = modes[m];
                 var low = lowerBound;
-                var high = Math.min(upperBound, globalBestHeight < Infinity ? globalBestHeight : upperBound);
+                var high = Math.min(upperBound, globalBestHeight);
 
                 var bestForCombo = null;
                 var bestHeightForCombo = Infinity;
@@ -217,7 +237,7 @@ app.bringToFront();
 
                     if (res) {
                         var actualH = computeLayoutHeight(res);
-                        if (actualH < bestHeightForCombo) {
+                        if (actualH <= maxHeightPx && actualH < bestHeightForCombo) {
                             bestHeightForCombo = actualH;
                             bestForCombo = res;
                         }
@@ -234,7 +254,76 @@ app.bringToFront();
             }
         }
 
-        return globalBestLayout;
+        return {
+            layout: globalBestLayout,
+            heightPx: globalBestHeight
+        };
+    }
+
+    // Recommend which tabs (or extra copies) to uncheck so it fits inside maxHeightPx
+    function recommendTabsToUncheck(entries, rollWidth, maxHeightPx, autoCalculateHeight) {
+        var sim = [];
+        for (var i = 0; i < entries.length; i++) {
+            sim.push({
+                ref: entries[i],
+                doc: entries[i].doc,
+                qty: entries[i].qty,
+                w: Math.round(entries[i].doc.width.as("px")),
+                h: Math.round(entries[i].doc.height.as("px"))
+            });
+        }
+
+        var removedTabs = [];
+        var removedCopies = [];
+
+        function currentItems() {
+            var arr = [];
+            for (var i = 0; i < sim.length; i++) {
+                for (var q = 0; q < sim[i].qty; q++) {
+                    arr.push({ doc: sim[i].doc, w: sim[i].w, h: sim[i].h, name: sim[i].doc.name });
+                }
+            }
+            return arr;
+        }
+
+        var guard = 0;
+        while (guard++ < 200) {
+            var items = currentItems();
+            if (items.length === 0) return null;
+
+            var testPack = packWithinMaxHeight(items, rollWidth, maxHeightPx, autoCalculateHeight);
+            if (testPack) {
+                return {
+                    sim: sim,
+                    removedTabs: removedTabs,
+                    removedCopies: removedCopies
+                };
+            }
+
+            var bestIdx = -1;
+            var bestImpact = -1;
+            for (var i = 0; i < sim.length; i++) {
+                if (sim[i].qty <= 0) continue;
+                var impact = sim[i].w * sim[i].h;
+                if (impact > bestImpact) {
+                    bestImpact = impact;
+                    bestIdx = i;
+                }
+            }
+
+            if (bestIdx === -1) return null;
+
+            var chosen = sim[bestIdx];
+            if (chosen.qty > 1) {
+                chosen.qty -= 1;
+                removedCopies.push(chosen.doc.name + " (1 copy)");
+            } else {
+                chosen.qty = 0;
+                removedTabs.push(chosen.ref);
+            }
+        }
+
+        return null;
     }
 
     function formatEntryRow(entry) {
@@ -244,22 +333,30 @@ app.bringToFront();
     }
 
     function showMainDialog() {
-        var win = new Window("dialog", "AutoPrint - Roll Width, Tabs & Laminate");
+        var win = new Window("dialog", "AutoPrint - Roll Size, Tabs & Laminate");
         win.orientation = "column";
         win.alignChildren = ["fill", "top"];
         win.spacing = 8;
         win.margins = 12;
 
-        var rollPanel = win.add("panel", undefined, "Roll Width (Inches @ 300 PPI)");
-        rollPanel.orientation = "row";
+        // --- ROLL WIDTH & HEIGHT MODE ---
+        var rollPanel = win.add("panel", undefined, "Roll Size & Height Mode (@ 300 PPI)");
+        rollPanel.orientation = "column";
         rollPanel.alignChildren = ["left", "center"];
         rollPanel.margins = 8;
-        rollPanel.spacing = 18;
+        rollPanel.spacing = 6;
 
-        var rb18 = rollPanel.add("radiobutton", undefined, "18 inch (18\" roll)");
-        var rb24 = rollPanel.add("radiobutton", undefined, "24 inch (24\" roll)");
-        rb18.value = (DEFAULT_ROLL_INCHES === 18);
-        rb24.value = (DEFAULT_ROLL_INCHES !== 18);
+        var rbRow = rollPanel.add("group");
+        rbRow.orientation = "row";
+        rbRow.spacing = 18;
+
+        var rb12 = rbRow.add("radiobutton", undefined, "12 inch (Max height: 18 in)");
+        var rb24 = rbRow.add("radiobutton", undefined, "24 inch (Max height: 120 in)");
+        rb12.value = (DEFAULT_ROLL_INCHES === 12);
+        rb24.value = (DEFAULT_ROLL_INCHES !== 12);
+
+        var cbAutoHeight = rollPanel.add("checkbox", undefined, "Auto-calculate height (uncheck to keep max height: 18\" for 12\" roll, 120\" for 24\" roll)");
+        cbAutoHeight.value = true;
 
         var allEntries = [];
         for (var i = 0; i < app.documents.length; i++) {
@@ -271,6 +368,7 @@ app.bringToFront();
             });
         }
 
+        // --- TOP SECTION: Checkboxes + inline Qty ---
         var topPanel = win.add("panel", undefined, "1. Select Open Tabs & Set Copies (" + allEntries.length + " open)");
         topPanel.orientation = "column";
         topPanel.alignChildren = ["fill", "top"];
@@ -396,6 +494,7 @@ app.bringToFront();
             rebuildCards();
         };
 
+        // --- BOTTOM SECTION: 3 Laminate Cards ---
         var bottomPanel = win.add("panel", undefined, "2. Laminate Sections (Checked tabs only — Order: Glossy > Glitter > Matte)");
         bottomPanel.orientation = "column";
         bottomPanel.alignChildren = ["fill", "top"];
@@ -523,40 +622,51 @@ app.bringToFront();
 
         if (win.show() != 1) return null;
 
-        var rollInches = rb18.value ? 18 : 24;
+        var rollInches = rb12.value ? 12 : 24;
+        var spec = ROLL_SPECS[rollInches];
 
         var buckets = { glossy: [], glitter: [], matte: [] };
         for (var i = 0; i < allEntries.length; i++) {
             var e = allEntries[i];
             if (e.checked) {
-                buckets[e.bucket].push({ doc: e.doc, qty: sanitizeQty(e.qty) });
+                buckets[e.bucket].push({
+                    doc: e.doc,
+                    qty: sanitizeQty(e.qty),
+                    checked: true
+                });
             }
         }
 
         return {
-            rollInches: rollInches,
-            rollWidth: rollInches * PPI,
+            rollInches: spec.inches,
+            rollWidth: spec.inches * PPI,
+            maxHeightInches: spec.maxHeightInches,
+            maxHeightPx: spec.maxHeightInches * PPI,
+            autoCalculateHeight: cbAutoHeight.value,
             buckets: buckets,
             skipBadPpi: cbSkipBadPpi.value,
             closeSources: cbCloseSources.value
         };
     }
 
-    function buildSectionItems(entries, rollInches, rollWidth, skipBadPpi, warnings) {
+    function buildSectionItems(entries, config, warnings) {
         var items = [];
         var validDocs = [];
 
         for (var i = 0; i < entries.length; i++) {
-            var d = entries[i].doc;
-            var qty = entries[i].qty;
+            var e = entries[i];
+            var d = e.doc;
+            var qty = e.qty;
 
-            if (d.width.as("px") > rollWidth) {
-                alert("Document exceeds " + rollInches + "-inch roll width:\n" + d.name);
+            if (qty <= 0) continue;
+
+            if (d.width.as("px") > config.rollWidth) {
+                alert("Document exceeds " + config.rollInches + "-inch roll width:\n" + d.name);
                 return null;
             }
 
             if (Math.abs(d.resolution - PPI) > 0.01) {
-                if (skipBadPpi) {
+                if (config.skipBadPpi) {
                     warnings.push("Skipped (not 300 PPI): " + d.name);
                     continue;
                 } else {
@@ -575,6 +685,7 @@ app.bringToFront();
             validDocs.push(d);
             for (var q = 0; q < qty; q++) {
                 items.push({
+                    entry: e,
                     doc: d,
                     w: w,
                     h: h,
@@ -586,39 +697,67 @@ app.bringToFront();
         return { items: items, validDocs: validDocs };
     }
 
-    function packSectionDocument(sectionMeta, entries, rollInches, rollWidth, skipBadPpi, warnings, saveFolder) {
-        var built = buildSectionItems(entries, rollInches, rollWidth, skipBadPpi, warnings);
+    function packSectionDocument(sectionMeta, entries, config, warnings, saveFolder) {
+        var built = buildSectionItems(entries, config, warnings);
         if (!built) return null;
         if (built.items.length === 0) return null;
 
         var items = built.items;
-        var bestLayout = packMinimumHeight(items, rollWidth);
+        var packed = packWithinMaxHeight(items, config.rollWidth, config.maxHeightPx, config.autoCalculateHeight);
 
-        if (!bestLayout) {
-            alert(
-                "Error: Maximum height exceeded for " + sectionMeta.label + "!\n\n" +
-                "Selected photos cannot fit within " + MAX_HEIGHT_INCHES + " inches at " + rollInches + "-inch width."
-            );
+        if (!packed) {
+            var rec = recommendTabsToUncheck(entries, config.rollWidth, config.maxHeightPx, config.autoCalculateHeight);
+
+            var msg = "Error: Maximum height exceeded for " + sectionMeta.label + "!\n" +
+                      "Limit: " + config.rollInches + "\" width × " + config.maxHeightInches + "\" max height.\n\n";
+
+            if (rec && (rec.removedTabs.length > 0 || rec.removedCopies.length > 0)) {
+                msg += "Recommended to uncheck / reduce so it fits:\n";
+                for (var t = 0; t < rec.removedTabs.length; t++) {
+                    msg += "  • Uncheck tab: " + rec.removedTabs[t].doc.name + "\n";
+                }
+                for (var c = 0; c < rec.removedCopies.length; c++) {
+                    msg += "  • Reduce qty: " + rec.removedCopies[c] + "\n";
+                }
+                msg += "\nClick YES to automatically apply these removals and retry this section,\n" +
+                       "or NO to cancel and adjust manually.";
+
+                if (confirm(msg)) {
+                    var filtered = [];
+                    for (var k = 0; k < rec.sim.length; k++) {
+                        if (rec.sim[k].qty > 0) {
+                            rec.sim[k].ref.qty = rec.sim[k].qty;
+                            filtered.push(rec.sim[k].ref);
+                        } else {
+                            rec.sim[k].ref.checked = false;
+                        }
+                    }
+                    return packSectionDocument(sectionMeta, filtered, config, warnings, saveFolder);
+                }
+            } else {
+                alert(msg + "Selected photos cannot fit within " + config.maxHeightInches + " inches.");
+            }
             return null;
         }
 
-        var finalHeightPx = computeLayoutHeight(bestLayout);
+        var bestLayout = packed.layout;
+        var finalHeightPx = packed.heightPx;
         var finalHeightInches = finalHeightPx / PPI;
 
-        if (finalHeightInches > MAX_HEIGHT_INCHES) {
+        if (finalHeightInches > config.maxHeightInches) {
             alert(
                 "Error: Maximum height exceeded for " + sectionMeta.label + "!\n\n" +
-                "Required: " + finalHeightInches.toFixed(2) + " in (Max: " + MAX_HEIGHT_INCHES + " in)"
+                "Required: " + finalHeightInches.toFixed(2) + " in (Max: " + config.maxHeightInches + " in)"
             );
             return null;
         }
 
         var heightInchesStr = finalHeightInches.toFixed(2);
-        var docTitle = "AutoPrint_" + sectionMeta.tag + "_" + rollInches + "x" + heightInchesStr + "in";
+        var docTitle = "AutoPrint_" + sectionMeta.tag + "_" + config.rollInches + "x" + heightInchesStr + "in";
 
         var output = app.documents.add(
-            UnitValue(rollInches, "in"),
-            UnitValue(finalHeightInches, "in"),
+            UnitValue(config.rollWidth, "px"),
+            UnitValue(finalHeightPx, "px"),
             PPI,
             docTitle,
             NewDocumentMode.RGB,
@@ -666,7 +805,8 @@ app.bringToFront();
             label: sectionMeta.label,
             doc: output,
             count: items.length,
-            heightInches: heightInchesStr,
+            widthInches: output.width.as("in").toFixed(2),
+            heightInches: output.height.as("in").toFixed(2),
             savedPath: savedPath,
             validDocs: built.validDocs
         };
@@ -702,15 +842,7 @@ app.bringToFront();
             var entries = config.buckets[meta.key];
             if (!entries || entries.length === 0) continue;
 
-            var res = packSectionDocument(
-                meta,
-                entries,
-                config.rollInches,
-                config.rollWidth,
-                config.skipBadPpi,
-                warnings,
-                saveFolder
-            );
+            var res = packSectionDocument(meta, entries, config, warnings, saveFolder);
             if (!res) return;
 
             results.push(res);
@@ -734,13 +866,18 @@ app.bringToFront();
             }
         }
 
-        var summary = "AutoPrint completed (" + config.rollInches + "\" roll, Order: Glossy > Glitter > Matte):\n\n";
+        var summary = "AutoPrint Completed!\n" +
+                      "Roll Order: Glossy > Glitter > Matte\n" +
+                      "Mode: " + (config.autoCalculateHeight ? "Auto-calculated height" : "Fixed max height (" + config.maxHeightInches + " in)") + "\n\n";
+
         for (var r = 0; r < results.length; r++) {
-            summary += (r + 1) + ". " + results[r].label +
-                " — " + results[r].count + " items, " + config.rollInches + "\" x " + results[r].heightInches + "\"\n";
+            summary += (r + 1) + ". " + results[r].label + "\n" +
+                "   • Photos: " + results[r].count + "\n" +
+                "   • Exact Size: " + results[r].widthInches + " in × " + results[r].heightInches + " in (300 PPI)\n\n";
         }
+
         if (warnings.length > 0) {
-            summary += "\nWarnings:\n- " + warnings.join("\n- ");
+            summary += "Warnings:\n- " + warnings.join("\n- ");
         }
 
         alert(summary);
