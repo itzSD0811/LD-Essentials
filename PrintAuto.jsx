@@ -3,32 +3,25 @@
 /*
     AutoPrint.jsx
     Photoshop 2022
-    24-inch Roll Packing System
+    Roll Packing System (18-inch or 24-inch @ 300 PPI)
 
-    7200px width @ 300 PPI
-    Max height: 120 inches (36000px) per finish roll
-    Top area: All open tabs with Checkbox + inline Qty box (Select All / Deselect All)
-    Bottom area: Only checked tabs appear in 3 laminate cards (default: Glossy Laminate)
-    Order:
-      1. Glossy Laminate
-      2. Glitter Laminate
-      3. Matte Laminate
-    Zero gap
-    No crop
-    No resize
-    No overlap
-    90-degree rotation only
-    Individual editable layers
+    - Output document created in INCHES (UnitValue(..., "in") @ 300 PPI)
+    - Max height: 120 inches per finish roll
+    - Multi-heuristic minimum-height packing (tightens gaps / minimizes roll length)
+    - Top area: All open tabs with Checkbox + inline Qty box (Select All / Deselect All)
+    - Bottom area: Only checked tabs appear in 3 laminate cards (default: Glossy Laminate)
+    - Order: 1. Glossy Laminate -> 2. Glitter Laminate -> 3. Matte Laminate
+    - Zero gap, No crop, No resize, No overlap, 90-degree rotation only
 */
 
 app.bringToFront();
 
 (function () {
 
-    var ROLL_WIDTH = 7200;
+    var DEFAULT_ROLL_INCHES = 24;
     var PPI = 300;
     var MAX_HEIGHT_INCHES = 120;
-    var MAX_HEIGHT_PX = MAX_HEIGHT_INCHES * PPI; // 36000 px
+    var MAX_HEIGHT_PX = MAX_HEIGHT_INCHES * PPI;
 
     var FINISH_ORDER = [
         { key: "glossy",  label: "Glossy Laminate",  tag: "Glossy" },
@@ -106,8 +99,8 @@ app.bringToFront();
         return cleaned;
     }
 
-    function pack(items, height) {
-        var free = [{ x: 0, y: 0, w: ROLL_WIDTH, h: height }];
+    function pack(items, height, rollWidth, mode) {
+        var free = [{ x: 0, y: 0, w: rollWidth, h: height }];
         var placements = [];
 
         for (var i = 0; i < items.length; i++) {
@@ -126,7 +119,16 @@ app.bringToFront();
 
                     var shortSide = Math.min(f.w - w, f.h - h);
                     var longSide = Math.max(f.w - w, f.h - h);
-                    var score = shortSide * 100000 + longSide;
+                    var areaWaste = (f.w * f.h) - (w * h);
+
+                    var score;
+                    if (mode === "baf") {
+                        // Best Area Fit + slight top-left / y-height bias
+                        score = areaWaste * 1000 + (f.y + h) * 10 + f.x;
+                    } else {
+                        // Best Short Side Fit + y-height bias to keep roll compact
+                        score = shortSide * 100000 + longSide * 100 + (f.y + h);
+                    }
 
                     if (score < bestScore) {
                         bestScore = score;
@@ -136,7 +138,7 @@ app.bringToFront();
                             w: w,
                             h: h,
                             rotated: r == 1,
-                            index: i
+                            item: item
                         };
                     }
                 }
@@ -150,37 +152,130 @@ app.bringToFront();
         return placements;
     }
 
+    function computeLayoutHeight(layout) {
+        var maxY = 0;
+        for (var i = 0; i < layout.length; i++) {
+            maxY = Math.max(maxY, layout[i].y + layout[i].h);
+        }
+        return Math.max(1, maxY);
+    }
+
+    function sortItems(items, strategy) {
+        var copy = items.slice(0);
+        copy.sort(function (a, b) {
+            if (strategy === "area") {
+                return (b.w * b.h) - (a.w * a.h);
+            }
+            if (strategy === "maxSide") {
+                return Math.max(b.w, b.h) - Math.max(a.w, a.h);
+            }
+            if (strategy === "height") {
+                return b.h - a.h;
+            }
+            if (strategy === "perimeter") {
+                return (b.w + b.h) - (a.w + a.h);
+            }
+            return (b.w * b.h) - (a.w * a.h);
+        });
+        return copy;
+    }
+
+    function packMinimumHeight(items, rollWidth) {
+        var strategies = ["area", "maxSide", "height", "perimeter"];
+        var modes = ["bssf", "baf"];
+
+        var totalArea = 0;
+        var maxDim = 0;
+        for (var i = 0; i < items.length; i++) {
+            totalArea += items[i].w * items[i].h;
+            maxDim = Math.max(maxDim, items[i].w, items[i].h);
+        }
+
+        var lowerBound = Math.max(1, Math.floor(totalArea / rollWidth));
+        var upperBound = Math.min(
+            MAX_HEIGHT_PX,
+            Math.max(lowerBound + maxDim, Math.ceil((totalArea / rollWidth) * 1.8) + maxDim)
+        );
+
+        var globalBestLayout = null;
+        var globalBestHeight = Infinity;
+
+        for (var s = 0; s < strategies.length; s++) {
+            var sorted = sortItems(items, strategies[s]);
+
+            for (var m = 0; m < modes.length; m++) {
+                var mode = modes[m];
+                var low = lowerBound;
+                var high = Math.min(upperBound, globalBestHeight < Infinity ? globalBestHeight : upperBound);
+
+                var bestForCombo = null;
+                var bestHeightForCombo = Infinity;
+
+                while (low <= high) {
+                    var mid = Math.floor((low + high) / 2);
+                    var res = pack(sorted, mid, rollWidth, mode);
+
+                    if (res) {
+                        var actualH = computeLayoutHeight(res);
+                        if (actualH < bestHeightForCombo) {
+                            bestHeightForCombo = actualH;
+                            bestForCombo = res;
+                        }
+                        high = actualH - 1;
+                    } else {
+                        low = mid + 1;
+                    }
+                }
+
+                if (bestForCombo && bestHeightForCombo < globalBestHeight) {
+                    globalBestHeight = bestHeightForCombo;
+                    globalBestLayout = bestForCombo;
+                }
+            }
+        }
+
+        return globalBestLayout;
+    }
+
     function formatEntryRow(entry) {
         return entry.doc.name + "  [" + entry.qty + "x]  (" +
             entry.doc.width.as("in").toFixed(2) + "\" x " +
             entry.doc.height.as("in").toFixed(2) + "\")";
     }
 
-    // Main UI: Top Checkbox + Qty list -> Bottom 3 Laminate Cards
     function showMainDialog() {
-        var win = new Window("dialog", "AutoPrint - Select Tabs & Assign Laminate");
+        var win = new Window("dialog", "AutoPrint - Roll Width, Tabs & Laminate");
         win.orientation = "column";
         win.alignChildren = ["fill", "top"];
-        win.spacing = 10;
-        win.margins = 14;
+        win.spacing = 8;
+        win.margins = 12;
 
-        // Track state for all open documents
+        var rollPanel = win.add("panel", undefined, "Roll Width (Inches @ 300 PPI)");
+        rollPanel.orientation = "row";
+        rollPanel.alignChildren = ["left", "center"];
+        rollPanel.margins = 8;
+        rollPanel.spacing = 18;
+
+        var rb18 = rollPanel.add("radiobutton", undefined, "18 inch (18\" roll)");
+        var rb24 = rollPanel.add("radiobutton", undefined, "24 inch (24\" roll)");
+        rb18.value = (DEFAULT_ROLL_INCHES === 18);
+        rb24.value = (DEFAULT_ROLL_INCHES !== 18);
+
         var allEntries = [];
         for (var i = 0; i < app.documents.length; i++) {
             allEntries.push({
                 doc: app.documents[i],
                 checked: true,
                 qty: 1,
-                bucket: "glossy" // default section
+                bucket: "glossy"
             });
         }
 
-        // --- TOP SECTION: Checkboxes + inline Qty ---
         var topPanel = win.add("panel", undefined, "1. Select Open Tabs & Set Copies (" + allEntries.length + " open)");
         topPanel.orientation = "column";
         topPanel.alignChildren = ["fill", "top"];
-        topPanel.margins = 10;
-        topPanel.spacing = 6;
+        topPanel.margins = 8;
+        topPanel.spacing = 5;
 
         var topBtnRow = topPanel.add("group");
         topBtnRow.orientation = "row";
@@ -188,7 +283,6 @@ app.bringToFront();
         var btnSelectAll = topBtnRow.add("button", undefined, "Select All");
         var btnDeselectAll = topBtnRow.add("button", undefined, "Deselect All");
 
-        // Header row
         var headerRow = topPanel.add("group");
         headerRow.orientation = "row";
         headerRow.alignChildren = ["left", "center"];
@@ -197,11 +291,10 @@ app.bringToFront();
         var hQty = headerRow.add("statictext", undefined, "Qty");
         hQty.preferredSize.width = 50;
 
-        // Scroll-safe container (2 columns if many docs)
-        var listWrap = topPanel.add("group");
-        listWrap.orientation = "column";
-        listWrap.alignChildren = ["fill", "top"];
-        listWrap.spacing = 4;
+        var listContainer = topPanel.add("group");
+        listContainer.orientation = "column";
+        listContainer.alignChildren = ["fill", "top"];
+        listContainer.spacing = 3;
 
         var rowControls = [];
         var listBoxes = {};
@@ -234,12 +327,17 @@ app.bringToFront();
             return q;
         }
 
+        var visibleRows = Math.min(allEntries.length, 8);
         for (var i = 0; i < allEntries.length; i++) {
-            (function (entry) {
-                var row = listWrap.add("group");
+            (function (entry, idx) {
+                var row = listContainer.add("group");
                 row.orientation = "row";
                 row.alignChildren = ["left", "center"];
                 row.spacing = 8;
+                if (idx >= visibleRows) {
+                    row.visible = false;
+                    row.maximumSize.height = 0;
+                }
 
                 var labelText = entry.doc.name + "  (" +
                     entry.doc.width.as("in").toFixed(2) + "\" x " +
@@ -273,7 +371,13 @@ app.bringToFront();
                 };
 
                 rowControls.push({ cb: cb, qtyBox: qtyBox, entry: entry });
-            })(allEntries[i]);
+            })(allEntries[i], i);
+        }
+
+        if (allEntries.length > visibleRows) {
+            topPanel.add("statictext", undefined,
+                "Note: Showing first " + visibleRows + " rows in UI (all " + allEntries.length + " open tabs are tracked; use Select All / Deselect All)."
+            );
         }
 
         btnSelectAll.onClick = function () {
@@ -292,14 +396,11 @@ app.bringToFront();
             rebuildCards();
         };
 
-        // --- BOTTOM SECTION: 3 Laminate Cards ---
         var bottomPanel = win.add("panel", undefined, "2. Laminate Sections (Checked tabs only — Order: Glossy > Glitter > Matte)");
         bottomPanel.orientation = "column";
         bottomPanel.alignChildren = ["fill", "top"];
-        bottomPanel.margins = 10;
-        bottomPanel.spacing = 6;
-
-        bottomPanel.add("statictext", undefined, "Select item(s) and click move buttons, double-click to cycle, or drag between cards.");
+        bottomPanel.margins = 8;
+        bottomPanel.spacing = 5;
 
         var cols = bottomPanel.add("group");
         cols.orientation = "row";
@@ -355,11 +456,11 @@ app.bringToFront();
             var p = cols.add("panel", undefined, sectionTitles[s]);
             p.orientation = "column";
             p.alignChildren = ["fill", "fill"];
-            p.margins = 8;
-            p.spacing = 6;
+            p.margins = 7;
+            p.spacing = 5;
 
             var lb = p.add("listbox", undefined, [], { multiselect: true });
-            lb.preferredSize = [270, 190];
+            lb.preferredSize = [270, 150];
             listBoxes[key] = lb;
             bindListInteractions(key);
 
@@ -384,7 +485,6 @@ app.bringToFront();
             }
         }
 
-        // Bulk move buttons
         var bulkRow = bottomPanel.add("group");
         bulkRow.orientation = "row";
         bulkRow.spacing = 8;
@@ -407,7 +507,6 @@ app.bringToFront();
 
         rebuildCards();
 
-        // Options row
         var optRow = win.add("group");
         optRow.orientation = "row";
         optRow.spacing = 14;
@@ -416,7 +515,6 @@ app.bringToFront();
         var cbCloseSources = optRow.add("checkbox", undefined, "Close source tabs after save");
         cbCloseSources.value = false;
 
-        // OK / Cancel
         var actionRow = win.add("group");
         actionRow.orientation = "row";
         actionRow.alignment = ["right", "center"];
@@ -424,6 +522,8 @@ app.bringToFront();
         var btnRun = actionRow.add("button", undefined, "Pack & Generate", { name: "ok" });
 
         if (win.show() != 1) return null;
+
+        var rollInches = rb18.value ? 18 : 24;
 
         var buckets = { glossy: [], glitter: [], matte: [] };
         for (var i = 0; i < allEntries.length; i++) {
@@ -434,13 +534,15 @@ app.bringToFront();
         }
 
         return {
+            rollInches: rollInches,
+            rollWidth: rollInches * PPI,
             buckets: buckets,
             skipBadPpi: cbSkipBadPpi.value,
             closeSources: cbCloseSources.value
         };
     }
 
-    function buildSectionItems(entries, skipBadPpi, warnings) {
+    function buildSectionItems(entries, rollInches, rollWidth, skipBadPpi, warnings) {
         var items = [];
         var validDocs = [];
 
@@ -448,8 +550,8 @@ app.bringToFront();
             var d = entries[i].doc;
             var qty = entries[i].qty;
 
-            if (d.width.as("px") > ROLL_WIDTH) {
-                alert("Document exceeds 24-inch roll width:\n" + d.name);
+            if (d.width.as("px") > rollWidth) {
+                alert("Document exceeds " + rollInches + "-inch roll width:\n" + d.name);
                 return null;
             }
 
@@ -481,77 +583,51 @@ app.bringToFront();
             }
         }
 
-        items.sort(function (a, b) {
-            return (b.w * b.h) - (a.w * a.h);
-        });
-
         return { items: items, validDocs: validDocs };
     }
 
-    function packSectionDocument(sectionMeta, entries, skipBadPpi, warnings, saveFolder) {
-        var built = buildSectionItems(entries, skipBadPpi, warnings);
+    function packSectionDocument(sectionMeta, entries, rollInches, rollWidth, skipBadPpi, warnings, saveFolder) {
+        var built = buildSectionItems(entries, rollInches, rollWidth, skipBadPpi, warnings);
         if (!built) return null;
         if (built.items.length === 0) return null;
 
         var items = built.items;
-
-        var low = 1;
-        var high = 0;
-        for (var i = 0; i < items.length; i++) {
-            high += Math.max(items[i].w, items[i].h);
-        }
-
-        var searchHigh = Math.min(high, MAX_HEIGHT_PX);
-        var bestLayout = null;
-
-        while (low <= searchHigh) {
-            var mid = Math.floor((low + searchHigh) / 2);
-            var result = pack(items, mid);
-            if (result) {
-                bestLayout = result;
-                searchHigh = mid - 1;
-            } else {
-                low = mid + 1;
-            }
-        }
+        var bestLayout = packMinimumHeight(items, rollWidth);
 
         if (!bestLayout) {
             alert(
                 "Error: Maximum height exceeded for " + sectionMeta.label + "!\n\n" +
-                "Selected photos cannot fit within " + MAX_HEIGHT_INCHES + " inches (" + MAX_HEIGHT_PX + " px) at 24-inch width."
+                "Selected photos cannot fit within " + MAX_HEIGHT_INCHES + " inches at " + rollInches + "-inch width."
             );
             return null;
         }
 
-        var finalHeight = 0;
-        for (var i = 0; i < bestLayout.length; i++) {
-            finalHeight = Math.max(finalHeight, bestLayout[i].y + bestLayout[i].h);
-        }
-        finalHeight = Math.max(1, finalHeight);
+        var finalHeightPx = computeLayoutHeight(bestLayout);
+        var finalHeightInches = finalHeightPx / PPI;
 
-        if (finalHeight > MAX_HEIGHT_PX) {
+        if (finalHeightInches > MAX_HEIGHT_INCHES) {
             alert(
                 "Error: Maximum height exceeded for " + sectionMeta.label + "!\n\n" +
-                "Required: " + (finalHeight / PPI).toFixed(2) + " in (Max: " + MAX_HEIGHT_INCHES + " in)"
+                "Required: " + finalHeightInches.toFixed(2) + " in (Max: " + MAX_HEIGHT_INCHES + " in)"
             );
             return null;
         }
 
-        var heightInches = (finalHeight / PPI).toFixed(2);
-        var docTitle = "AutoPrint_" + sectionMeta.tag + "_24x" + heightInches + "in";
+        var heightInchesStr = finalHeightInches.toFixed(2);
+        var docTitle = "AutoPrint_" + sectionMeta.tag + "_" + rollInches + "x" + heightInchesStr + "in";
 
         var output = app.documents.add(
-            UnitValue(ROLL_WIDTH, "px"),
-            UnitValue(finalHeight, "px"),
+            UnitValue(rollInches, "in"),
+            UnitValue(finalHeightInches, "in"),
             PPI,
             docTitle,
             NewDocumentMode.RGB,
             DocumentFill.WHITE
         );
 
-        for (var i = 0; i < items.length; i++) {
-            var source = items[i].doc;
+        for (var i = 0; i < bestLayout.length; i++) {
             var position = bestLayout[i];
+            var source = position.item.doc;
 
             app.activeDocument = source;
             source.selection.selectAll();
@@ -560,7 +636,7 @@ app.bringToFront();
 
             app.activeDocument = output;
             var layer = output.paste();
-            layer.name = items[i].name;
+            layer.name = position.item.name;
 
             if (position.rotated) {
                 layer.rotate(90);
@@ -590,7 +666,7 @@ app.bringToFront();
             label: sectionMeta.label,
             doc: output,
             count: items.length,
-            heightInches: heightInches,
+            heightInches: heightInchesStr,
             savedPath: savedPath,
             validDocs: built.validDocs
         };
@@ -621,13 +697,20 @@ app.bringToFront();
         var results = [];
         var docsToClose = [];
 
-        // Strict order: 1. Glossy Laminate -> 2. Glitter Laminate -> 3. Matte Laminate
         for (var s = 0; s < FINISH_ORDER.length; s++) {
             var meta = FINISH_ORDER[s];
             var entries = config.buckets[meta.key];
             if (!entries || entries.length === 0) continue;
 
-            var res = packSectionDocument(meta, entries, config.skipBadPpi, warnings, saveFolder);
+            var res = packSectionDocument(
+                meta,
+                entries,
+                config.rollInches,
+                config.rollWidth,
+                config.skipBadPpi,
+                warnings,
+                saveFolder
+            );
             if (!res) return;
 
             results.push(res);
@@ -651,10 +734,10 @@ app.bringToFront();
             }
         }
 
-        var summary = "AutoPrint completed (Order: Glossy > Glitter > Matte):\n\n";
+        var summary = "AutoPrint completed (" + config.rollInches + "\" roll, Order: Glossy > Glitter > Matte):\n\n";
         for (var r = 0; r < results.length; r++) {
             summary += (r + 1) + ". " + results[r].label +
-                " — " + results[r].count + " items, 24\" x " + results[r].heightInches + "\"\n";
+                " — " + results[r].count + " items, " + config.rollInches + "\" x " + results[r].heightInches + "\"\n";
         }
         if (warnings.length > 0) {
             summary += "\nWarnings:\n- " + warnings.join("\n- ");
